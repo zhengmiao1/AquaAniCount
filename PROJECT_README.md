@@ -163,7 +163,7 @@ The CountGD workflow in this repository builds on the upstream CountGD project i
 
 ## Results Visualization
 
-Results from CountGD with Swin backbone LoRA fine-tuning across four fish counting datasets. All models use the same CountGD architecture (GroundingDINO ViT-B backbone) with dataset-specific adaptation via soft prompt tuning and/or LoRA fine-tuning of the Swin vision encoder.
+Results from CountGD with Swin backbone LoRA fine-tuning across fish counting datasets. All models use the same CountGD architecture (GroundingDINO ViT-B backbone) with dataset-specific adaptation via soft prompt tuning and/or LoRA fine-tuning of the Swin vision encoder.
 
 ### Quantitative Summary
 
@@ -172,7 +172,9 @@ Results from CountGD with Swin backbone LoRA fine-tuning across four fish counti
 | IOCfish5k | Wild underwater | 18.74 | 86.0% | Swin-only LoRA (RunB) |
 | FCCL Fish Tanks | Aquarium tanks (dense) | 71.92 | 76.9% | LoRA Vision Encoder, K=10 |
 | FCCL Fish Bucket | Container (moderate) | — | — | Soft Prompt + LoRA |
+<!--
 | MFT25 | Video frames (sparse) | 1.40 | 90.5% | Prompt Tune / LoRA, K=0 |
+-->
 
 ---
 
@@ -182,14 +184,14 @@ Wild underwater scenes with highly variable fish density (0–1000+ fish per ima
 
 **Prediction vs. Ground Truth (test set, n=2000):**
 
-<img src="docs/figures/iocfish5k_pred_vs_gt.png" width="220"/>
+<img src="assets/figures/iocfish5k_pred_vs_gt.png" width="220"/>
 
 **Sample detection panels:**
 
 | | |
 |:---|:---|
-| Sparse scene | <img src="docs/figures/iocfish5k_panel_sparse.png" width="640"/> |
-| Dense school | <img src="docs/figures/iocfish5k_panel_dense.png" width="640"/> |
+| Sparse scene | <img src="assets/figures/iocfish5k_panel_sparse.png" width="640"/> |
+| Dense school | <img src="assets/figures/iocfish5k_panel_dense.png" width="640"/> |
 
 ---
 
@@ -199,11 +201,11 @@ Aquarium tank footage with extreme fish density (~800–1100 fish per image). Th
 
 **Few-shot sweep — MAE / F1 / Precision / Recall across methods and K:**
 
-<img src="docs/figures/tanks_fewshot_combined.png" width="700"/>
+<img src="assets/figures/tanks_fewshot_combined.png" width="700"/>
 
 **Sample detection panel:**
 
-<img src="docs/figures/tanks_panel.png" width="700"/>
+<img src="assets/figures/tanks_panel.png" width="700"/>
 
 ---
 
@@ -213,14 +215,15 @@ Container/bucket footage with moderate fish density. Soft prompt tuning + LoRA d
 
 **Prediction vs. Ground Truth:**
 
-<img src="docs/figures/bucket_pred_vs_gt.png" width="220"/>
+<img src="assets/figures/bucket_pred_vs_gt.png" width="220"/>
 
 **Sample detection panel:**
 
-<img src="docs/figures/bucket_panel.png" width="700"/>
+<img src="assets/figures/bucket_panel.png" width="700"/>
 
 ---
 
+<!--
 ### MFT25
 
 MOT-format video dataset with relatively sparse fish scenes. Models trained on IOCfish5k or fccl_fish_tanks transfer near-perfectly at K=0, achieving **MAE = 1.40** and **F1 = 90.5%** with no target-domain training.
@@ -238,3 +241,4 @@ MOT-format video dataset with relatively sparse fish scenes. Models trained on I
 | MSK-002 (frame 1) | <img src="docs/figures/mft25_panel_msk002_1.png" width="640"/> |
 | MSK-002 (frame 2) | <img src="docs/figures/mft25_panel_msk002_2.png" width="640"/> |
 | SN-001 | <img src="docs/figures/mft25_panel_sn001_1.png" width="640"/> |
+-->
