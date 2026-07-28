@@ -169,10 +169,6 @@ Results from AquaAniCount with Swin backbone LoRA fine-tuning across fish counti
 
 Wild underwater scenes with highly variable fish density (0–1000+ fish per image). The model is fine-tuned with Swin backbone LoRA (stages 2–3) using count regression loss, achieving **MAE = 18.74** and **F1 = 86.0%** on the 2000-image test set.
 
-**Prediction vs. Ground Truth (test set, n=2000):**
-
-<img src="assets/figures/iocfish5k_pred_vs_gt.png" width="220"/>
-
 **Sample detection panels:**
 
 | | |
@@ -199,10 +195,6 @@ Aquarium tank footage with extreme fish density (~800–1100 fish per image). Ad
 ### FCCL Fish Bucket
 
 Container/bucket footage with moderate fish density. Soft prompt tuning + LoRA decoder fine-tuning on the small training set (5 images online training).
-
-**Prediction vs. Ground Truth:**
-
-<img src="assets/figures/bucket_pred_vs_gt.png" width="220"/>
 
 **Sample detection panel:**
 
