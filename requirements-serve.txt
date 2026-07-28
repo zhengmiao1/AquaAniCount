@@ -1,0 +1,6 @@
+# Serving-only deps missing from the `countgd` conda env.
+# (torch, torchvision, opencv-python, matplotlib, pillow, scipy, numpy, pandas
+#  are already installed there.)
+fastapi>=0.110,<0.116
+uvicorn[standard]>=0.29,<0.35
+python-multipart>=0.0.9

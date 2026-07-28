@@ -1,0 +1,202 @@
+# Deployment Plan — FCCL Soft-CountGD Fish-Counting Service
+### `deployment_fccl_soft_countgd.plan` · production-grade local serving, research-lab standard
+
+---
+
+## Context
+
+The repo trains a best-in-class fish-tank counter — **CountGD (GroundingDINO Swin-B + DETR decoder, 900 queries) fine-tuned with a decoder-only `ca_text` LoRA** on cropped tank data, scored with the **soft-round count** head. On the labeled 10-image held-out tank test split it achieves **MAE 71.6 / Mean Accuracy 92.8% / Detection F1 77.0%**. Today the only way to run it is a batch research CLI (`tools/activation_diagnostics.py`) over a fixed dataset split — there is **no service, no API, no UI**.
+
+The goal is to turn that trained model into a **stable, always-warm local service** that anyone (phone or computer, on- or off-campus) can hit: upload a fish-tank photo → get back the **fish count**, a **jet heatmap overlay**, a **detection overlay**, and **accuracy/benchmark metrics**, rendered in a **top-company "big-screen" (大屏) dashboard**. The design follows the standard industry pattern for keep-warm single-model inference (FastAPI + a single warm worker + a serialized GPU forward, the same "one model instance = one in-flight request" contract Triton/TorchServe give — without their operational weight), with a React + ECharts control-room front end and a Cloudflare-Tunnel HTTPS edge for mobile.
+
+**Design decisions (confirmed with user):** React + Vite + Tailwind + shadcn/ui + ECharts front end; off-campus access via Cloudflare Tunnel (HTTPS) + campus-IP direct on-campus; accuracy shown as a labeled-set **benchmark panel** plus an **optional "enter true count"** live-accuracy field (uploads have no ground truth, so honest per-upload signals + benchmark is the correct framing).
+
+Nothing under `scripts/`, `tools/`, `utils/`, `CountGD/` is modified — all inference code is **imported and reused**. All new code lands in an isolated `serve/` package.
+
+---
+
+## Architecture (one process, warm model, HTTPS edge)
+
+```
+ Phone / Laptop ──HTTPS──▶ Cloudflare Tunnel ──▶ 127.0.0.1:8000  (uvicorn --workers 1)
+   (camera/upload)          (fish.<domain>)          │
+ On-campus ──HTTP──▶ 169.237.118.201:8000 ───────────┤
+                                                      ▼
+                                        FastAPI app (serve/app.py)
+                                         ├─ GET  /                 → React dist (StaticFiles)
+                                         ├─ POST /api/predict      → count + 3 images + signals
+                                         ├─ GET  /api/benchmark    → labeled-set MAE/F1/MeanAcc
+                                         ├─ POST /api/accuracy      → optional live accuracy
+                                         └─ GET  /api/health       → warm/latency/gpu
+                                                      │  asyncio.Lock + 1-thread executor
+                                                      ▼
+                              FishCounter (serve/inference.py)  ── warm on GPU 0 (RTX 6000 Ada)
+                              build_countgd_model → inject LoRA → forward_one("fish")
+```
+
+**Why single warm worker.** The base+LoRA weights (~1.2 GB) plus per-tile activations sit comfortably on one 48 GB RTX 6000 Ada; 7 GPUs stay free. A single CUDA module is **not safe under concurrent `forward`**, so we serialize: one `asyncio.Lock` gates a 1-thread `ThreadPoolExecutor` running `predict`, keeping the event loop free to serve `/health`, static assets, and queue the next request. `uvicorn --workers 1` guarantees exactly one resident model (never N workers each loading 1.2 GB). This is the canonical keep-warm serving contract, minus the Triton/TorchServe operational overhead.
+
+---
+
+## The inference contract (reuse, don't rewrite)
+
+`serve/inference.py` wraps three existing pieces; **it writes no new model logic**:
+
+| Reused symbol | Location | Role |
+|---|---|---|
+| `build_countgd_model(args)` | `scripts/countgd_iocfish5k_fewshot.py:422` | Build GroundingDINO from cfg, load base ckpt (`strict=False`), `.eval()`. **Mutates `args`** by merging the cfg dict (sets `modelname`, `num_queries=900`, …). |
+| LoRA inject/load branch | `tools/activation_diagnostics.py:1514-1540` (uses `_inject_swin_lora:162`, `_inject_decoder_lora:126`) | Reads the `.pt` metadata and **self-configures** the LoRA; then `load_state_dict(ckpt["model_state"], strict=False)`. Copy this ~26-line block verbatim into a `_inject_and_load_lora()` helper. |
+| `forward_one(model, transform, device, pil, prompt, conf_thresh, …)` | `scripts/visualize_activation_from_tuned_text.py:85` (→ `utils/countgd_tiling.py:204` `countgd_predict_boxes_scores`) | Single-image forward. Returns `boxes_merged` (**pixel xyxy**), `scores_merged`, `det_map` (Gaussian, **unnormalized**), `pred_count`, `pred_count_full`, `crop_triggered`. Auto 2×2-tiles dense images. |
+
+**Load-bearing gotchas (validated against the code):**
+1. **Set random-text-encoder env BEFORE build.** At module import, set `COUNTGD_TEXT_ENCODER=random`, `COUNTGD_RANDOM_TEXT_USE_LAYERNORM=0`, `COUNTGD_RANDOM_TEXT_STD=0.02` (matches training regime in `visualize_activation_from_tuned_text.py:287-296`). The LoRA ckpt is invalid without this.
+2. **sys.path.** Insert `PROJECT_ROOT` and `PROJECT_ROOT/CountGD` at the front of `sys.path` before importing `scripts.*` / `tools.*` / `utils.*` (mirror `activation_diagnostics.py:54-59`). Do this in `serve/__init__.py`.
+3. **`args` namespace** must pre-set: `countgd_config`, `countgd_ckpt`, `heads_ckpt=None`, `infer_size=800`, `infer_max_size=1333`, `options=None`, `device="cuda"`. (`build_countgd_model` reads `args.options`; `heads_ckpt` via `getattr`.)
+4. **EXIF.** Phone photos are 4032×3024 with orientation tags → `pil = ImageOps.exif_transpose(Image.open(f)).convert("RGB")` so boxes/heatmap align with what the user sees.
+5. **`det_map` is unnormalized** — matplotlib auto-scales it, but cv2/PNG export must do `heat / max(heat.max(), 1e-8)` first.
+6. **`boxes_merged` is pixel xyxy**, not normalized cxcywh — do **not** feed it to `CountGD/tools/inference_on_a_image.py:plot_boxes_to_image` (which expects normalized cxcywh + a `tgt` dict). Draw pixel xyxy directly.
+7. **Custom CUDA op load order.** `import MultiScaleDeformableAttention` fails standalone (`libc10.so`) but resolves once **torch is imported first** — the real pipeline already does this; no rebuild needed.
+8. **Keep inference knobs identical to `test_eval`** so live counts match the published benchmark: `conf_thresh=0.23`, `infer_size=800/1333`, `tile_saturation_pred_limit=600`, `tile_batch_size=16`, `tile_overlap=0.15`, `tile_nms_iou=0.5`, `count_pred_mode=soft_round`, `soft_temp=0.01`.
+
+`FishCounter.predict(pil) -> dict`: `{count, count_full, boxes(px xyxy), scores, det_map, crop_triggered, image_size, latency_ms}`. On construction, run one **warmup** `predict` on a bundled test image to trigger cuDNN autotune / the deformable-attn path so the first real request isn't slow.
+
+---
+
+## Backend — `serve/` (FastAPI)
+
+**`serve/config.py`** — all absolute paths + knobs in one place:
+- base ckpt `CountGD/checkpoints/checkpoint_fsc147_best.pth`
+- LoRA ckpt `outputs/fccl_fish_tanks/countgd/Lora_finetuning/pareto_sweep/fccl_tanks_pareto_wc5_wl1p0_swin_catext_lora_2026_05_19-10_08_51/swin_catext_lora_best.pt`
+- cfg `CountGD/config/cfg_fsc147_vit_b.py`
+- benchmark CSVs `…/fccl_tanks_pareto_wc5_wl1p0_…/test_eval/{counting_metrics.csv,detection_metrics.csv}`
+- port 8000 (5000/9000 are taken), `display_max_side=1152`, inference knobs.
+
+**`serve/inference.py`** — `FishCounter` (build + LoRA + warmup + `predict`), per the contract above.
+
+**`serve/render.py`** — server-side rendering → base64 (cv2 in the hot path; thread-safe, fast; all behind the lock):
+- `heatmap_png(pil, det_map)` — normalize `det_map`, resize, `cv2.applyColorMap(…, COLORMAP_JET)`, blend `0.45·img + 0.55·heat` (the `CLIP_Count/run.py:559` recipe).
+- `detection_png(pil, boxes, scores)` — scale to display size; **sparse** (≤200 boxes) → `PIL.ImageDraw.rectangle`; **dense** → filled center-dots colored by score on a green→yellow→red ramp (legible for ~1000-fish tanks).
+- `original_png(pil)` — downscale + JPEG for transport (originals ~3 MB). All panels ≤1152 px long side.
+- `full_panel_png(...)` (optional) — thin wrapper over `draw_panel` (`activation_diagnostics.py:777`) for a downloadable 1×3 diagnostic when GT is supplied.
+
+**`serve/benchmark.py`** — parse the two `test_eval` CSVs → `{mae:71.6, rmse:94.2, nae:0.072, mean_accuracy:0.928, precision:0.777, recall:0.764, f1:0.770, tp:7500, fp:2153, fn:2317, n:10, split:"held-out tank test"}`. No recompute. (Confirmed values: MAE 71.600, RMSE 94.217, NAE 0.0719, mapa 0.928085, P 0.7770, R 0.7640, F1 0.7704.)
+
+**`serve/app.py`** — FastAPI:
+- **lifespan**: build `FishCounter` (+ warmup) into `app.state.counter`; create `asyncio.Lock` + 1-thread `ThreadPoolExecutor`; load benchmark. Set `matplotlib.use("Agg")` before any pyplot import.
+- `POST /api/predict` (multipart; reject non-image / >25 MB) → `async with lock: run_in_executor(predict)` then render 3 panels → JSON `{count, count_full, crop_triggered, latency_ms, confidence:{mean,median,histogram}, density_per_mpx, image_size, original_png, heatmap_png, detection_png, metrics_note}`.
+- `GET /api/benchmark` → benchmark dict. `GET /api/health` → `{status, model_loaded, device, gpu_name, last_latency_ms, uptime_s}`. `POST /api/accuracy` `{pred_count,true_count}` → `{abs_error, accuracy:1-|p-g|/g}`.
+- `app.mount("/", StaticFiles(directory="serve/web/dist", html=True))` — serves the built React app.
+
+---
+
+## Frontend — React big-screen dashboard (`serve/web/`)
+
+**Stack:** React + Vite + TypeScript + Tailwind + shadcn/ui + **Apache ECharts** (dark control-room theme). **Built once** with `npm run build` → static `serve/web/dist/`, served by FastAPI `StaticFiles`. **The running service has zero Node dependency** — `dist/` is the only artifact it touches; commit `dist/` (or build in a Makefile step) so a redeploy/restart never needs `npm`. This preserves "stable/reliable" while delivering the top-company 大屏 polish the user asked for. Follow the **`dataviz` skill** palette/stat-tile guidance when building charts and KPI tiles.
+
+**Layout** (`App.tsx` + components; CSS-grid, responsive):
+- **Top bar** — "FCCL Fish Counting · Live"; right: health pill polling `/api/health` (green "Model warm · RTX 6000 Ada · ~0.8 s").
+- **Hero KPI row** — giant animated **COUNT**; tiles: mean confidence, tiling fired (yes/no), latency.
+- **Upload zone** — drag-drop + click + `<input type="file" accept="image/*" capture="environment">` for phone camera; preview + "Analyze"; spinner.
+- **3-panel image grid** — Original | Heatmap (jet) | Detection (boxes/dots); click-to-zoom lightbox; stacks to one column < 768 px.
+- **Confidence histogram** (ECharts bar) + **density gauge** (count / megapixel).
+- **Benchmark panel** — stat tiles MAE 71.6 / RMSE 94.2 / **Mean Accuracy 92.8%** / **F1 77.0%** (P 77.7 · R 76.4) from `/api/benchmark`, captioned *"measured on labeled held-out tanks, not on your upload."* Collapsible "what these mean." Optional **"I know the true count"** input → `/api/accuracy` → live abs-error + accuracy for that image.
+
+---
+
+## Metrics semantics (three clearly-labeled tiers)
+
+1. **Per-upload, GT-free (always):** predicted count, full-frame count, mean/median confidence + histogram, `crop_triggered`/saturation flag, density (count/megapixel), latency.
+2. **Model accuracy (benchmark panel):** MAE 71.6 / RMSE 94.2 / Mean Accuracy 92.8% / F1 77.0% on the labeled 10-image test split — explicitly captioned as labeled-set performance.
+3. **Optional live accuracy:** user-entered true count → abs error + accuracy for that one upload.
+
+This is the honest framing: arbitrary phone uploads have **no ground truth**, so no per-upload accuracy % is fabricated.
+
+---
+
+## Networking & access
+
+- **Bind** `uvicorn --host 0.0.0.0 --port 8000 --workers 1` (`CUDA_VISIBLE_DEVICES=0`).
+- **On-campus** (laptop/phone on UCD net/VPN): `http://169.237.118.201:8000` — direct, lowest latency.
+- **Off-campus / cellular:** **Cloudflare Tunnel** (`cloudflared tunnel`) → stable `https://fish.<yourdomain>` (or a `trycloudflare.com` quick URL). TLS at the edge, **no inbound campus-firewall hole, no phone VPN**. HTTPS also satisfies iOS/`getUserMedia` camera requirements. **Tailscale** (`tailscale serve https / 8000`) is the equally-good private alternative if you prefer device-scoped access over a public URL.
+
+---
+
+## Process management & reliability
+
+**systemd `--user` service** (`serve/fccl-fish.service`): `Type=simple`, `ExecStart=/home/zhengm/.conda/envs/countgd/bin/uvicorn serve.app:app --host 0.0.0.0 --port 8000 --workers 1`, `WorkingDirectory=<project root>`, `Environment=CUDA_VISIBLE_DEVICES=0`, `Restart=always`, `RestartSec=5`, `StartLimitIntervalSec=0`. `loginctl enable-linger zhengm` so it survives logout; logs via `journalctl --user -u fccl-fish -f`. A second unit `serve/cloudflared.service` keeps the tunnel up. The lifespan warmup means the health pill only goes green **after** the model is truly ready. Fallbacks: `serve/run.sh` (tmux/nohup) for dev; supervisor if user-systemd is unavailable.
+
+---
+
+## File / directory layout (new, isolated)
+
+```
+serve/
+  __init__.py            # sys.path insert (PROJECT_ROOT + CountGD); random-text-encoder env
+  config.py              # abs paths, knobs, port, display sizes
+  inference.py           # FishCounter: build_countgd_model + LoRA inject + warmup + predict()
+  render.py              # heatmap_png / detection_png / original_png / full_panel_png → base64
+  benchmark.py           # parse test_eval CSVs → dict
+  app.py                 # FastAPI: lifespan warm-load, Lock+1-thread executor, endpoints, StaticFiles
+  web/                   # React + Vite + Tailwind + shadcn/ui + ECharts source
+    src/… , index.html , package.json , dist/   # dist/ is what FastAPI serves
+  requirements-serve.txt # fastapi, uvicorn[standard], python-multipart  (only the missing deps)
+  run.sh                 # dev launcher
+  fccl-fish.service      # systemd --user unit (uvicorn)
+  cloudflared.service    # systemd --user unit (tunnel)
+  README.md              # install / run / tunnel / systemd / curl smoke tests
+```
+(This plan lives at `data/deployment_fccl_soft_countgd.plan`; a copy is kept with the code in `serve/`.)
+
+---
+
+## Dependencies (one-time)
+
+`countgd` env (Python 3.9.23, torch 2.2.1+cu121) already has cv2 / matplotlib / PIL / scipy. **Install only:** `fastapi`, `uvicorn[standard]`, `python-multipart` (→ `serve/requirements-serve.txt`). Frontend build host needs Node 18+ (build only, not at serve time). `cloudflared` binary for the tunnel.
+
+---
+
+## Implementation steps (ordered)
+
+1. **Scaffold** `serve/` + keep this `deployment_fccl_soft_countgd.plan` as the canonical spec.
+2. `serve/__init__.py` (sys.path + env) and `serve/config.py` (paths/knobs).
+3. `serve/inference.py` — `FishCounter`; verify build + LoRA-inject prints only expected missing/unexpected keys; warmup on `IMG_7970.jpeg`.
+4. `serve/render.py` + `serve/benchmark.py`.
+5. `serve/app.py` — lifespan, lock+executor, all endpoints, StaticFiles.
+6. `serve/requirements-serve.txt`; `pip install` into `countgd`.
+7. React app in `serve/web/` → components + ECharts + responsive layout → `npm run build` → `dist/`.
+8. `serve/run.sh`, `serve/fccl-fish.service`, `serve/cloudflared.service`, `serve/README.md`.
+9. Bring up Cloudflare Tunnel; wire systemd user services + linger.
+
+---
+
+## Verification (end-to-end)
+
+1. **Deps/op:** `pip install -r serve/requirements-serve.txt`; `python -c "import torch, MultiScaleDeformableAttention; print('op ok')"` (torch first).
+2. **Build smoke:** `python -c "from serve.inference import FishCounter; c=FishCounter(); print(c.predict_path('data/fccl_fish_data/fccl_fish_tanks/images/IMG_7970.jpeg')['count'])"` — expect a plausible dense count (GT 956) and LoRA-injected prints.
+3. **Launch + health:** `bash serve/run.sh`; `curl localhost:8000/api/health` → `model_loaded:true`.
+4. **API parity:** `curl -F file=@…/IMG_7970.jpeg localhost:8000/api/predict | jq '{count,crop_triggered,latency_ms}'` for all 10 test images; **cross-check counts** against `…/test_eval/activation_diagnostics_per_image.csv` (match within tiling nondeterminism). `curl localhost:8000/api/benchmark` → MAE 71.6 / Mean-Acc 0.928 / F1 0.770.
+5. **Concurrency:** 3 parallel `curl` → all correct, none error, `/api/health` stays responsive.
+6. **Desktop UI:** open `http://169.237.118.201:8000`, drag-drop → count hero + heatmap + detection + histogram + benchmark render; EXIF-rotated photo displays upright with aligned overlays.
+7. **Phone:** open the Cloudflare/Tailscale HTTPS URL → "take photo" → full flow + responsive layout.
+8. **Reliability:** `systemctl --user start fccl-fish`; `kill` the process → auto-restart; health recovers after warmup.
+
+---
+
+## Critical files (reuse targets)
+
+- `scripts/visualize_activation_from_tuned_text.py:85` — `forward_one` (single-image forward; text-encoder env at :287-296).
+- `scripts/countgd_iocfish5k_fewshot.py:422` — `build_countgd_model` (required `args` fields).
+- `tools/activation_diagnostics.py` — LoRA inject/load `:1514-1540`, `_inject_swin_lora:162`, `_inject_decoder_lora:126`, `draw_panel:777`, sys.path `:54-59`.
+- `utils/countgd_tiling.py:204` — `countgd_predict_boxes_scores` (merged boxes + scores + tiling).
+- `outputs/fccl_fish_tanks/countgd/Lora_finetuning/pareto_sweep/fccl_tanks_pareto_wc5_wl1p0_swin_catext_lora_2026_05_19-10_08_51/` — `swin_catext_lora_best.pt` + `test_eval/{counting,detection}_metrics.csv`.
+- `CountGD/checkpoints/checkpoint_fsc147_best.pth`, `CountGD/config/cfg_fsc147_vit_b.py` — base weights + cfg.
+
+## Risks & mitigations
+
+- **GPU concurrency corruption** → single warm worker + Lock + 1-thread executor (§Architecture).
+- **First-request latency** → warmup call in lifespan.
+- **EXIF-misaligned overlays** → `exif_transpose` at ingest.
+- **JSON bloat from 4032×3024** → render all panels ≤1152 px, JPEG the original.
+- **Frontend redeploy fragility** → commit built `dist/`; serve never runs `npm`.
+- **Off-campus reachability / camera HTTPS** → Cloudflare Tunnel edge TLS.
+- **Count ≠ benchmark** → keep inference knobs byte-identical to `test_eval`.

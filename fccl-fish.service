@@ -1,0 +1,27 @@
+# systemd --user unit for the FCCL fish-counting API + dashboard.
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp serve/fccl-fish.service ~/.config/systemd/user/
+#   loginctl enable-linger $USER            # survive logout
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fccl-fish
+# Logs:  journalctl --user -u fccl-fish -f
+[Unit]
+Description=FCCL Soft-CountGD fish-counting service (FastAPI + dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/users/zheng/projects/fccl_fish_count
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=FCCL_PORT=8000
+ExecStart=/home/zhengm/.conda/envs/countgd/bin/uvicorn serve.app:app --host 0.0.0.0 --port 8000 --workers 1
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+# Give the model time to build + warm up before systemd considers it failed.
+TimeoutStartSec=180
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Frontend dependencies
+node_modules/
+
+# Runtime and experiment outputs
+logs/
+log/
+outputs/
+tmp/
+*.log
+
+# Large local artifacts
+weights/
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/

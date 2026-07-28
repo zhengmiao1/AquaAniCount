@@ -1,0 +1,5 @@
+node_modules/
+.vite/
+*.log
+# dist/ is intentionally committed — the running service serves it and never
+# needs `npm` at runtime (see deployment plan). Rebuild with `npm run build`.
