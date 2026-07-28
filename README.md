@@ -1,7 +1,7 @@
 # FCCL Fish Counting 🐟
 
 Unified fish-counting research workspace with multiple pipelines:
-- CountGD-based counting (text-only / few-shot exemplars / adaptive variants)
+- AquaAniCount-based counting (text-only / few-shot exemplars / adaptive variants)
 - Qwen-VL based counting and adapter tuning
 - Gemini-based counting
 - Common evaluation and diagnostics tools
@@ -14,7 +14,7 @@ This repository is organized for fast experimentation on IOCfish5K/FCCL-style da
 
 Main workflows in this project:
 
-1. **CountGD pipeline**: run fish counting with CountGD checkpoints and optional exemplar boxes.
+1. **AquaAniCount pipeline**: run fish counting with AquaAniCount checkpoints and optional exemplar boxes.
 2. **Qwen pipeline**: run vision-language counting with Qwen2.5-VL and optional adapter training.
 3. **Gemini pipeline**: run API-based counting with Google Gemini models.
 4. **Evaluation**: compute MAE/RMSE/MeanAccuracy from prediction CSV files and XML annotations.
@@ -24,13 +24,13 @@ Main workflows in this project:
 ## Project Structure 📁
 
 ```text
-fccl_fish_count/
+AquaAniCount/
   scripts/                # training/inference entry scripts
   tools/                  # evaluation, diagnostics, plotting, data utilities
   utils/                  # shared helpers (tiling, prompt tuning, adapters, etc.)
   data/                   # local datasets (e.g. IOCfish5k, fccl_fish_data)
   outputs/                # experiment outputs (csv/log/plots)
-  CountGD/                # upstream CountGD codebase (model + configs)
+  AquaAniCount/           # model codebase and configs
   IOC/                    # additional model/data components
   experiments.sh          # historical experiment command log
 ```
@@ -45,10 +45,10 @@ Recommended:
 - Python 3.9+
 - CUDA-enabled PyTorch (for local model inference/training)
 
-Install CountGD dependencies:
+Install AquaAniCount dependencies:
 
 ```bash
-cd CountGD
+cd AquaAniCount
 pip install -r requirements.txt
 cd models/GroundingDINO/ops
 python setup.py build install
@@ -80,17 +80,17 @@ For `data/fccl_fish_data`, see `data/fccl_fish_data/README.md`.
 
 ## Run Pipelines 🚀
 
-### A) CountGD few-shot / text-only
+### A) AquaAniCount few-shot / text-only
 
-Run from project root (uses `scripts/countgd_iocfish5k_fewshot.py`):
+Run from project root (uses `scripts/aquaanicount_iocfish5k_fewshot.py`):
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/countgd_iocfish5k_fewshot.py \
+CUDA_VISIBLE_DEVICES=0 python scripts/aquaanicount_iocfish5k_fewshot.py \
   --dataset_root data/IOCfish5k \
   --split_file test_id.txt \
   --prompt fish \
-  --countgd_config CountGD/config/cfg_fsc147_vit_b.py \
-  --countgd_ckpt CountGD/checkpoints/checkpoint_fsc147_best.pth \
+  --model_config AquaAniCount/config/cfg_fsc147_vit_b.py \
+  --model_ckpt AquaAniCount/checkpoints/checkpoint_fsc147_best.pth \
   --out_dir outputs \
   --limit 10
 ```
@@ -157,26 +157,13 @@ Outputs are saved into the same folder as the CSV:
 
 ## Acknowledgement
 
-The CountGD workflow in this repository builds on the upstream CountGD project in `CountGD/`.
+The AquaAniCount workflow in this repository builds on an adapted fish-counting model stack.
 
 ---
 
 ## Results Visualization
 
-Results from CountGD with Swin backbone LoRA fine-tuning across fish counting datasets. All models use the same CountGD architecture (GroundingDINO ViT-B backbone) with dataset-specific adaptation via soft prompt tuning and/or LoRA fine-tuning of the Swin vision encoder.
-
-### Quantitative Summary
-
-| Dataset | Scene Type | Best MAE | Best F1 | Method |
-|---|---|---|---|---|
-| IOCfish5k | Wild underwater | 18.74 | 86.0% | Swin-only LoRA (RunB) |
-| FCCL Fish Tanks | Aquarium tanks (dense) | 71.92 | 76.9% | LoRA Vision Encoder, K=10 |
-| FCCL Fish Bucket | Container (moderate) | — | — | Soft Prompt + LoRA |
-<!--
-| MFT25 | Video frames (sparse) | 1.40 | 90.5% | Prompt Tune / LoRA, K=0 |
--->
-
----
+Results from AquaAniCount with Swin backbone LoRA fine-tuning across fish counting datasets. The model uses dataset-specific adaptation via soft prompt tuning and/or LoRA fine-tuning of the Swin vision encoder.
 
 ### IOCfish5k
 
@@ -197,7 +184,7 @@ Wild underwater scenes with highly variable fish density (0–1000+ fish per ima
 
 ### FCCL Fish Tanks
 
-Aquarium tank footage with extreme fish density (~800–1100 fish per image). The 900-query limit of GroundingDINO is a fundamental bottleneck; adaptive tiling is applied. Models are evaluated under a few-shot sweep (K = 0–10 exemplars, 3 random seeds).
+Aquarium tank footage with extreme fish density (~800–1100 fish per image). Adaptive tiling is applied for dense scenes. Models are evaluated under a few-shot sweep (K = 0–10 exemplars, 3 random seeds).
 
 **Few-shot sweep — MAE / F1 / Precision / Recall across methods and K:**
 
